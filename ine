@@ -1,0 +1,838 @@
+#!/usr/bin/env python3
+# Copyright 2026 Paolo AC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""ine — consulta las estadísticas del INE desde el terminal.
+
+    ine buscar TEXTO
+    ine tablas OPERACION
+    ine variables TABLA
+    ine valores TABLA VARIABLE
+    ine ultimo TABLA|SERIE [--donde VARIABLE=VALOR] [--desde FECHA] [--hasta FECHA]
+
+Todas aceptan --json o --csv.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import json
+import re
+import sys
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+API = "https://servicios.ine.es/wstempus/js/ES"
+UA = "ine-cli/1.1 (consulta API Tempus del INE)"
+PETICIONES_POR_SEGUNDO = 6
+HILOS = 8
+PERIODOS_POR_DEFECTO = 4  # periodos que se piden por tabla para tener el anterior
+MAXIMO_COMPLETAR = 60  # series que se completan una a una como mucho
+
+# La API nombra el tipo de dato en DATOS_TABLA y DATOS_SERIE con det=2, pero en
+# las respuestas escuetas solo da el número. Estos son los que aparecen en los
+# datos publicados; el resto se muestra como "tipo N".
+TIPOS = {1: "Definitivo", 3: "Avance"}
+
+COLUMNAS = [
+    "serie",
+    "nombre",
+    "periodo",
+    "valor",
+    "unidad",
+    "tipo",
+    "periodo_anterior",
+    "valor_anterior",
+    "variacion",
+    "variacion_pct",
+    "secreto",
+]
+
+
+class ErrorINE(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# utilidades
+# --------------------------------------------------------------------------
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def sin_acentos(texto):
+    desc = unicodedata.normalize("NFKD", str(texto))
+    return "".join(c for c in desc if not unicodedata.combining(c)).casefold().strip()
+
+
+def limpio(texto):
+    return " ".join((texto or "").split())
+
+
+class Limitador:
+    def __init__(self, por_segundo):
+        self.intervalo = 1.0 / por_segundo
+        self.lock = threading.Lock()
+        self.siguiente = 0.0
+
+    def esperar(self):
+        with self.lock:
+            ahora = time.monotonic()
+            if self.siguiente > ahora:
+                time.sleep(self.siguiente - ahora)
+                ahora = self.siguiente
+            self.siguiente = ahora + self.intervalo
+
+
+LIMITADOR = Limitador(PETICIONES_POR_SEGUNDO)
+
+
+def peticion(url, intentos=3, error404=None, error500=None):
+    """GET con reintentos. Devuelve el JSON decodificado, o None si viene vacío."""
+    ultimo = None
+    for intento in range(intentos):
+        LIMITADOR.esperar()
+        peticion_http = urllib.request.Request(
+            url, headers={"User-Agent": UA, "Accept": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(peticion_http, timeout=60) as resp:
+                cuerpo = resp.read()
+            texto = cuerpo.decode("utf-8", "replace").strip()
+            if not texto:
+                return None
+            if not texto.startswith(("[", "{")):
+                raise ErrorINE(
+                    "respuesta inesperada de la API: {}".format(limpio(texto)[:120])
+                )
+            return json.loads(texto)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise ErrorINE(
+                    error404
+                    or "no existe en la API del INE. Comprueba el identificador "
+                    "(las tablas y las series son números distintos)."
+                )
+            if exc.code == 500 and error500:
+                raise ErrorINE(error500)
+            ultimo = ErrorINE("la API del INE respondió HTTP {}".format(exc.code))
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            ultimo = ErrorINE("no se pudo conectar: {}".format(exc))
+        except json.JSONDecodeError:
+            ultimo = ErrorINE("la API devolvió algo que no es JSON")
+        time.sleep(1 + intento)
+    raise ultimo or ErrorINE("petición fallida")
+
+
+def fecha_local(milisegundos):
+    """La API da medianoche local en milisegundos; se convierte a fecha."""
+    momento = dt.datetime.utcfromtimestamp(milisegundos / 1000)
+    for desfase in (2, 1):  # horario de verano e invierno en Madrid
+        candidato = momento + dt.timedelta(hours=desfase)
+        if candidato.hour == 0:
+            return candidato.date()
+    return (momento + dt.timedelta(hours=2)).date()
+
+
+def fecha_de(dato):
+    """La API da la fecha en milisegundos o en ISO con desfase, según tip/det."""
+    crudo = dato.get("Fecha")
+    if isinstance(crudo, str):
+        return dt.date.fromisoformat(crudo[:10])
+    return fecha_local(crudo)
+
+
+def ordenar(datos):
+    """Ordena los datos del más antiguo al más reciente."""
+    return sorted(datos, key=fecha_de)
+
+
+def valor(dato):
+    if dato.get("Secreto"):
+        return None
+    return dato.get("Valor")
+
+
+def variacion(actual, anterior):
+    if actual is None or anterior is None:
+        return None, None
+    diferencia = actual - anterior
+    return diferencia, (None if anterior == 0 else diferencia / anterior * 100)
+
+
+def tipo_de(dato):
+    if not dato:
+        return ""
+    nombre = limpio((dato.get("TipoDato") or {}).get("Nombre"))
+    if nombre:
+        return nombre
+    codigo = dato.get("FK_TipoDato")
+    if codigo is None:
+        return ""
+    return TIPOS.get(codigo, "tipo {}".format(codigo))
+
+
+def fecha_api(texto, nombre):
+    """Acepta 2020-01-01 y 20200101 y devuelve AAAAMMDD."""
+    texto = (texto or "").strip()
+    for formato in ("%Y-%m-%d", "%Y%m%d"):
+        try:
+            return dt.datetime.strptime(texto, formato).strftime("%Y%m%d")
+        except ValueError:
+            continue
+    raise ErrorINE("{} debe ser una fecha del tipo 2020-01-01 o 20200101".format(nombre))
+
+
+# --------------------------------------------------------------------------
+# consultas
+# --------------------------------------------------------------------------
+
+
+def operaciones():
+    datos = peticion("{}/OPERACIONES_DISPONIBLES".format(API))
+    if not isinstance(datos, list):
+        raise ErrorINE("lista de operaciones inesperada")
+    return datos
+
+
+def resolver_operacion(operaciones_todas, texto):
+    """Acepta id, código (IPC) o fragmento del nombre."""
+    texto = (texto or "").strip()
+    if texto.isdigit():
+        for op in operaciones_todas:
+            if str(op.get("Id")) == texto:
+                return op
+        raise ErrorINE("no existe la operación con id {}".format(texto))
+    patron = sin_acentos(texto)
+    exactas = [
+        op
+        for op in operaciones_todas
+        if sin_acentos(op.get("Codigo") or "") == patron
+        or sin_acentos(op.get("Nombre") or "") == patron
+    ]
+    if len(exactas) == 1:
+        return exactas[0]
+    parciales = [op for op in operaciones_todas if patron in sin_acentos(op.get("Nombre") or "")]
+    if not parciales:
+        raise ErrorINE("ninguna operación coincide con {!r}".format(texto))
+    if len(parciales) == 1:
+        return parciales[0]
+    lista = ", ".join(
+        "{} ({})".format(op.get("Nombre", "")[:50], op.get("Id")) for op in parciales[:8]
+    )
+    raise ErrorINE(
+        "{} operaciones coinciden con {!r}: {}{}\nElige con el id o con el código.".format(
+            len(parciales), texto, lista, "…" if len(parciales) > 8 else ""
+        )
+    )
+
+
+def tablas_de(operacion_id):
+    datos = peticion("{}/TABLAS_OPERACION/{}".format(API, operacion_id))
+    return datos if isinstance(datos, list) else []
+
+
+def grupos_de(tabla):
+    datos = peticion(
+        "{}/GRUPOS_TABLA/{}".format(API, tabla),
+        error404="la tabla {} no existe en la API del INE".format(tabla),
+    )
+    return datos if isinstance(datos, list) else []
+
+
+def valores_de(tabla, grupo):
+    datos = peticion(
+        "{}/VALORES_GRUPOSTABLA/{}/{}".format(API, tabla, grupo),
+        error404="la tabla {} no tiene la variable {}".format(tabla, grupo),
+    )
+    return datos if isinstance(datos, list) else []
+
+
+def datos_tabla(tabla, nult=None, desde=None, hasta=None, tv=None):
+    """Todos los datos de una tabla en una sola petición.
+
+    Se pide con det=2 para traer unidad, escala, tipo de dato y periodo con
+    nombre. El nult de la API devuelve menos periodos de los pedidos, por eso se
+    piden varios y solo se usan los dos últimos de cada serie.
+    """
+    partes = ["det=2", "tip=A"]
+    if desde or hasta:
+        partes.append("date={}:{}".format(desde or "", hasta or ""))
+    else:
+        partes.append("nult={}".format(nult or PERIODOS_POR_DEFECTO))
+    # El parámetro tv se repite; unido por comas la API responde HTTP 500.
+    partes.extend("tv={}".format(filtro) for filtro in (tv or []))
+    datos = peticion(
+        "{}/DATOS_TABLA/{}?{}".format(API, tabla, "&".join(partes)),
+        error404="la tabla {} no existe en la API del INE".format(tabla),
+    )
+    return datos if isinstance(datos, list) else []
+
+
+def datos_serie(codigo, nult=None, desde=None, hasta=None):
+    """Datos de una serie. Aquí el nult sí es exacto."""
+    partes = ["det=2", "tip=A"]
+    if desde or hasta:
+        partes.append("date={}:{}".format(desde or "", hasta or ""))
+    else:
+        partes.append("nult={}".format(nult or 2))
+    datos = peticion(
+        "{}/DATOS_SERIE/{}?{}".format(API, codigo, "&".join(partes)),
+        error404="la serie {} no existe en la API del INE".format(codigo),
+        error500=(
+            "la API no reconoce la serie {} (responde 500 a las series que no "
+            "existen). Comprueba el código: ine buscar <texto>".format(codigo)
+        ),
+    )
+    if datos is None:
+        return {}
+    if isinstance(datos, list):
+        datos = datos[0] if datos else {}
+    return datos or {}
+
+
+def resolver_grupo(tabla, texto):
+    grupos = grupos_de(tabla)
+    if not grupos:
+        raise ErrorINE("la tabla {} no publica variables por esta vía".format(tabla))
+    texto = (texto or "").strip()
+    if texto.isdigit():
+        for grupo in grupos:
+            if str(grupo.get("Id")) == texto:
+                return grupo
+        raise ErrorINE(
+            "la tabla {} no tiene la variable {}. Variables: {}".format(
+                tabla, texto, ", ".join(g.get("Nombre", "") for g in grupos)
+            )
+        )
+    patron = sin_acentos(texto)
+    exactas = [g for g in grupos if sin_acentos(g.get("Nombre") or "") == patron]
+    if len(exactas) == 1:
+        return exactas[0]
+    parciales = [g for g in grupos if patron in sin_acentos(g.get("Nombre") or "")]
+    if len(parciales) == 1:
+        return parciales[0]
+    if not parciales:
+        raise ErrorINE(
+            "ninguna variable de la tabla {} coincide con {!r}. Variables: {}".format(
+                tabla, texto, ", ".join(g.get("Nombre", "") for g in grupos)
+            )
+        )
+    raise ErrorINE(
+        "{} variables coinciden con {!r}: {}".format(
+            len(parciales),
+            texto,
+            ", ".join("{} ({})".format(g.get("Nombre"), g.get("Id")) for g in parciales),
+        )
+    )
+
+
+def resolver_valor(tabla, grupo, texto):
+    """Devuelve el filtro tv (FK_Variable:Id) de un valor."""
+    texto = (texto or "").strip()
+    if re.fullmatch(r"\d+:\d+", texto):
+        return texto
+    valores = valores_de(tabla, grupo.get("Id"))
+    if not valores:
+        raise ErrorINE(
+            "la variable {} de la tabla {} no tiene valores por esta vía".format(
+                grupo.get("Nombre"), tabla
+            )
+        )
+    if texto.isdigit():
+        for val in valores:
+            if str(val.get("Id")) == texto:
+                return "{}:{}".format(val.get("FK_Variable"), val.get("Id"))
+        raise ErrorINE(
+            "la variable {} no tiene el valor {}. Por ejemplo: {}".format(
+                grupo.get("Nombre"), texto, valores[0].get("Nombre")
+            )
+        )
+    patron = sin_acentos(texto)
+    exactas = [
+        v
+        for v in valores
+        if sin_acentos(v.get("Nombre") or "") == patron
+        or sin_acentos(v.get("Codigo") or "") == patron
+    ]
+    if len(exactas) == 1:
+        val = exactas[0]
+        return "{}:{}".format(val.get("FK_Variable"), val.get("Id"))
+    parciales = [v for v in valores if patron in sin_acentos(v.get("Nombre") or "")]
+    if len(parciales) == 1:
+        val = parciales[0]
+        return "{}:{}".format(val.get("FK_Variable"), val.get("Id"))
+    if not parciales:
+        ejemplos = ", ".join(limpio(v.get("Nombre")) for v in valores[:6])
+        raise ErrorINE(
+            "la variable {} no tiene ningún valor que coincida con {!r}. Algunos: {}".format(
+                grupo.get("Nombre"), texto, ejemplos
+            )
+        )
+    raise ErrorINE(
+        "{} valores coinciden con {!r}: {}…".format(
+            len(parciales), texto, ", ".join(limpio(v.get("Nombre")) for v in parciales[:6])
+        )
+    )
+
+
+# --------------------------------------------------------------------------
+# salida
+# --------------------------------------------------------------------------
+
+
+def fmt_num(valor_, decimales=None):
+    if valor_ is None:
+        return "—"
+    if decimales is not None:
+        texto = "{:,.{}f}".format(valor_, decimales)
+    elif isinstance(valor_, float) and not valor_.is_integer():
+        texto = "{:,.3f}".format(valor_).rstrip("0").rstrip(".")
+    else:
+        texto = "{:,.0f}".format(valor_)
+    return texto.replace(",", "@").replace(".", ",").replace("@", ".")
+
+
+def fmt_sig(valor_, decimales=3, sufijo=""):
+    if valor_ is None:
+        return "—"
+    return ("+" if valor_ > 0 else "") + fmt_num(valor_, decimales) + sufijo
+
+
+def recortar(texto, ancho):
+    texto = limpio(texto)
+    return texto if len(texto) <= ancho else texto[: ancho - 1] + "…"
+
+
+def tabla(cabecera, filas, derecha=()):
+    todo = [cabecera] + filas
+    anchos = [max(len(str(f[i])) for f in todo) for i in range(len(cabecera))]
+    salida = []
+    for f in todo:
+        celdas = [
+            str(c).rjust(anchos[i]) if i in derecha else str(c).ljust(anchos[i])
+            for i, c in enumerate(f)
+        ]
+        salida.append("  ".join(celdas).rstrip())
+    return salida
+
+
+def salida_tabla(cabecera, filas, campos, modo, derecha=()):
+    if modo == "json":
+        print(json.dumps(filas, ensure_ascii=False, indent=2))
+        return
+    if modo == "csv":
+        w = csv.writer(sys.stdout, lineterminator="\n")
+        w.writerow(cabecera)
+        for f in filas:
+            w.writerow(["" if f.get(c) is None else f.get(c) for c in campos])
+        return
+    for linea in tabla(cabecera, [[f.get(c) for c in campos] for f in filas], derecha):
+        print(linea)
+
+
+def modo_de(args):
+    return "json" if args.json else "csv" if args.csv else "texto"
+
+
+def limitar(filas, limite):
+    """--limite 0, negativo o ausente significa todas."""
+    if not limite or limite <= 0:
+        return filas
+    return filas[:limite]
+
+
+def fila_de_serie(codigo, nombre, serie=None):
+    """Fila de salida con el último dato y el anterior de una serie."""
+    serie = serie or {}
+    datos = ordenar(serie.get("Data") or [])
+    ultimo = datos[-1] if datos else None
+    anterior = datos[-2] if len(datos) > 1 else None
+    actual = valor(ultimo) if ultimo else None
+    previo = valor(anterior) if anterior else None
+    dif, pct = variacion(actual, previo)
+    return {
+        "serie": codigo,
+        "nombre": limpio(nombre if nombre is not None else serie.get("Nombre")),
+        "periodo": fecha_de(ultimo).isoformat() if ultimo else "",
+        "valor": actual,
+        "unidad": limpio((serie.get("Unidad") or {}).get("Nombre")),
+        "tipo": tipo_de(ultimo),
+        "periodo_anterior": fecha_de(anterior).isoformat() if anterior else "",
+        "valor_anterior": previo,
+        "variacion": dif,
+        "variacion_pct": None if pct is None else round(pct, 2),
+        "secreto": bool(ultimo and ultimo.get("Secreto")),
+    }
+
+
+# --------------------------------------------------------------------------
+# comandos
+# --------------------------------------------------------------------------
+
+
+def cmd_buscar(args):
+    patron = sin_acentos(args.texto)
+    encontradas = []
+    for op in operaciones():
+        campos = [op.get("Nombre"), op.get("Codigo"), op.get("Descripcion")]
+        if any(patron in sin_acentos(c or "") for c in campos):
+            encontradas.append(
+                {
+                    "id": op.get("Id"),
+                    "codigo": op.get("Codigo") or "",
+                    "nombre": op.get("Nombre") or "",
+                }
+            )
+    if not encontradas:
+        log("ninguna operación del INE coincide con {!r}".format(args.texto))
+        return 1
+    exactas = [f for f in encontradas if sin_acentos(f["codigo"]) == patron]
+    encontradas.sort(key=lambda f: (0 if f in exactas else 1, sin_acentos(f["nombre"])))
+    mostradas = limitar(encontradas, args.limite)
+    salida_tabla(
+        ["id", "código", "nombre"],
+        mostradas,
+        ["id", "codigo", "nombre"],
+        modo_de(args),
+    )
+    if not args.json and not args.csv:
+        log("{} operaciones; para ver sus tablas: ine tablas <id>".format(len(encontradas)))
+    return 0
+
+
+def cmd_tablas(args):
+    op = resolver_operacion(operaciones(), args.operacion)
+    tablas_ = tablas_de(op.get("Id"))
+    if not tablas_:
+        log(
+            "la operación {} ({}) no publica tablas por esta vía".format(
+                op.get("Nombre"), op.get("Id")
+            )
+        )
+        return 1
+    filas = [
+        {
+            "id": t.get("Id"),
+            "nombre": limpio(t.get("Nombre")),
+            "desde": t.get("Anyo_Periodo_ini") or "",
+        }
+        for t in tablas_
+    ]
+    if not args.json and not args.csv:
+        log("{} — operación {}".format(op.get("Nombre"), op.get("Id")))
+    mostradas = limitar(filas, args.limite)
+    salida_tabla(
+        ["id", "desde", "nombre"],
+        mostradas,
+        ["id", "desde", "nombre"],
+        modo_de(args),
+        derecha=(0, 1),
+    )
+    if not args.json and not args.csv and len(mostradas) < len(filas):
+        log("mostrando {} de {} tablas".format(len(mostradas), len(filas)))
+    return 0
+
+
+def cmd_variables(args):
+    tabla = args.tabla.strip()
+    grupos = grupos_de(tabla)
+    if not grupos:
+        log("la tabla {} no publica variables por esta vía".format(tabla))
+        return 1
+    with ThreadPoolExecutor(max_workers=HILOS) as pool:
+        cuentas = list(pool.map(lambda g: len(valores_de(tabla, g.get("Id"))), grupos))
+    filas = [
+        {
+            "id": g.get("Id"),
+            "variable": limpio(g.get("Nombre")),
+            "valores": cuentas[i],
+        }
+        for i, g in enumerate(grupos)
+    ]
+    if not args.json and not args.csv:
+        log("tabla {}: {} variables".format(tabla, len(filas)))
+    salida_tabla(
+        ["id", "valores", "variable"],
+        filas,
+        ["id", "valores", "variable"],
+        modo_de(args),
+        derecha=(0, 1),
+    )
+    return 0
+
+
+def cmd_valores(args):
+    tabla = args.tabla.strip()
+    grupo = resolver_grupo(tabla, args.variable)
+    valores = valores_de(tabla, grupo.get("Id"))
+    if not valores:
+        log(
+            "la variable {} de la tabla {} no tiene valores por esta vía".format(
+                limpio(grupo.get("Nombre")), tabla
+            )
+        )
+        return 1
+    filas = [
+        {
+            "id": v.get("Id"),
+            "codigo": v.get("Codigo") or "",
+            "valor": limpio(v.get("Nombre")),
+            "variable": v.get("FK_Variable"),
+        }
+        for v in valores
+    ]
+    mostradas = limitar(filas, args.limite)
+    if not args.json and not args.csv:
+        log(
+            "tabla {}, variable {} ({}): {} valores".format(
+                tabla, limpio(grupo.get("Nombre")), grupo.get("Id"), len(filas)
+            )
+        )
+    salida_tabla(
+        ["id", "codigo", "valor"],
+        mostradas,
+        ["id", "codigo", "valor"],
+        modo_de(args),
+        derecha=(0,),
+    )
+    if not args.json and not args.csv:
+        log('para filtrar: ine ultimo <tabla> --donde "{}=<valor>"'.format(
+            limpio(grupo.get("Nombre"))
+        ))
+    return 0
+
+
+def filtros_de(args, tabla):
+    """Convierte los --donde VARIABLE=VALOR en filtros tv."""
+    tv = []
+    for donde in args.donde or []:
+        if "=" not in donde:
+            raise ErrorINE(
+                "cada --donde debe ser VARIABLE=VALOR, por ejemplo "
+                '"Provincias=Madrid" (recibido {!r})'.format(donde)
+            )
+        nombre_variable, nombre_valor = donde.split("=", 1)
+        grupo = resolver_grupo(tabla, nombre_variable)
+        tv.append(resolver_valor(tabla, grupo, nombre_valor))
+    return tv
+
+
+def completar_faltantes(filas, mostrar):
+    """Series con un solo dato dentro de la ventana: se pide el anterior."""
+    faltan = [f for f in mostrar if f["periodo"] and not f["periodo_anterior"]]
+    if not faltan:
+        return
+    if len(faltan) > MAXIMO_COMPLETAR:
+        log(
+            "{} series no traen el periodo anterior en la tabla; se completan {} "
+            "una a una. Para una concreta: ine ultimo <serie>".format(
+                len(faltan), MAXIMO_COMPLETAR
+            )
+        )
+        faltan = faltan[:MAXIMO_COMPLETAR]
+
+    def anterior(fila):
+        serie = datos_serie(fila["serie"], nult=2)
+        return fila["serie"], fila_de_serie(fila["serie"], fila["nombre"], serie)
+
+    with ThreadPoolExecutor(max_workers=HILOS) as pool:
+        completadas = dict(pool.map(anterior, faltan))
+    for i, fila in enumerate(filas):
+        nueva = completadas.get(fila["serie"])
+        if nueva and nueva["periodo"] and nueva["periodo"] >= fila["periodo"]:
+            filas[i] = nueva
+
+
+def cmd_ultimo(args):
+    objetivo = args.objetivo.strip()
+    modo = modo_de(args)
+    desde = fecha_api(args.desde, "--desde") if args.desde else None
+    hasta = fecha_api(args.hasta, "--hasta") if args.hasta else None
+    if desde and hasta and desde > hasta:
+        raise ErrorINE("--desde es posterior a --hasta")
+    rango = bool(desde or hasta)
+
+    if args.donde and not objetivo.isdigit():
+        raise ErrorINE("--donde solo se puede usar con una tabla, no con una serie")
+
+    if objetivo.isdigit():
+        tv = filtros_de(args, objetivo) if args.donde else []
+        series = datos_tabla(
+            objetivo, nult=PERIODOS_POR_DEFECTO, desde=desde, hasta=hasta, tv=tv
+        )
+        if not series:
+            log("la tabla {} no devolvió datos".format(objetivo))
+            return 1
+        filas = [
+            fila_de_serie(s.get("COD"), s.get("Nombre"), s)
+            for s in series
+            if s.get("COD")
+        ]
+        if not args.json and not args.csv:
+            detalle = ", filtrada" if tv else ""
+            log("tabla {}: {} series{}".format(objetivo, len(filas), detalle))
+        mostradas = limitar(filas, args.limite)
+        if not rango:
+            completar_faltantes(filas, mostradas)
+        if not any(f["periodo"] for f in mostradas):
+            log("ninguna serie de la tabla {} tiene datos en esa ventana".format(objetivo))
+            return 1
+        periodos = sorted(f["periodo"] for f in mostradas if f["periodo"])
+        if periodos and not args.json and not args.csv:
+            log("periodo más reciente: {}".format(periodos[-1]))
+        if len(mostradas) < len(filas) and not args.json and not args.csv:
+            log("mostrando {} de {} series".format(len(mostradas), len(filas)))
+        if modo == "texto":
+            con_tipo = any(f["tipo"] not in ("", "Definitivo") for f in mostradas)
+            con_unidad = len({f["unidad"] for f in mostradas}) > 1
+            cabecera = ["serie", "periodo", "valor"]
+            if con_unidad:
+                cabecera.append("unidad")
+            if con_tipo:
+                cabecera.append("tipo")
+            cabecera += ["variación", "%"]
+            filas_texto = []
+            for f in mostradas:
+                celdas = [
+                    recortar(f["serie"] + " " + f["nombre"], 56),
+                    f["periodo"] or "—",
+                    fmt_num(f["valor"]),
+                ]
+                if con_unidad:
+                    celdas.append(f["unidad"] or "—")
+                if con_tipo:
+                    celdas.append(f["tipo"])
+                celdas += [fmt_sig(f["variacion"]), fmt_sig(f["variacion_pct"], 2, " %")]
+                filas_texto.append(celdas)
+            for linea in tabla(cabecera, filas_texto, derecha=tuple(range(1, len(cabecera)))):
+                print(linea)
+        else:
+            salida_tabla(COLUMNAS, mostradas, COLUMNAS, modo)
+        return 0
+
+    serie = datos_serie(objetivo, desde=desde, hasta=hasta)
+    fila = fila_de_serie(objetivo, None, serie)
+    if not fila["periodo"]:
+        log("la serie {} no devolvió datos en esa ventana".format(objetivo))
+        return 1
+    if modo != "texto":
+        salida_tabla(COLUMNAS, [fila], COLUMNAS, modo)
+        return 0
+    print("{} — {}".format(fila["serie"], fila["nombre"]))
+    print()
+    sufijo = ""
+    if fila["tipo"] and fila["tipo"] != "Definitivo":
+        sufijo = "  ({})".format(fila["tipo"].lower())
+    print(
+        "  Último dato        {}   {}{}{}".format(
+            fila["periodo"],
+            fmt_num(fila["valor"]),
+            "  ({})".format(fila["unidad"]) if fila["unidad"] else "",
+            "  (secreto estadístico)"
+            if fila["valor"] is None and fila["secreto"]
+            else sufijo,
+        )
+    )
+    if fila["periodo_anterior"]:
+        print(
+            "  Periodo anterior   {}   {}   {} ({})".format(
+                fila["periodo_anterior"],
+                fmt_num(fila["valor_anterior"]),
+                fmt_sig(fila["variacion"]),
+                fmt_sig(fila["variacion_pct"], 2, " %"),
+            )
+        )
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="ine",
+        description="Consulta las estadísticas del INE (API Tempus) desde el terminal.",
+    )
+    sub = parser.add_subparsers(dest="comando", required=True)
+
+    def comun(p, limite_defecto=None):
+        p.add_argument(
+            "--limite",
+            type=int,
+            default=limite_defecto,
+            help="número máximo de filas (0 o sin valor: todas)",
+        )
+        grupo = p.add_mutually_exclusive_group()
+        grupo.add_argument("--json", action="store_true", help="salida JSON")
+        grupo.add_argument("--csv", action="store_true", help="salida CSV")
+
+    p = sub.add_parser("buscar", help="busca operaciones estadísticas por texto")
+    p.add_argument("texto", metavar="TEXTO")
+    comun(p)
+    p.set_defaults(func=cmd_buscar)
+
+    p = sub.add_parser("tablas", help="lista las tablas de una operación")
+    p.add_argument("operacion", metavar="OPERACION", help="id, código (IPC) o texto del nombre")
+    comun(p)
+    p.set_defaults(func=cmd_tablas)
+
+    p = sub.add_parser("variables", help="lista las variables de una tabla")
+    p.add_argument("tabla", metavar="TABLA")
+    comun(p)
+    p.set_defaults(func=cmd_variables)
+
+    p = sub.add_parser("valores", help="lista los valores de una variable de una tabla")
+    p.add_argument("tabla", metavar="TABLA")
+    p.add_argument("variable", metavar="VARIABLE", help="id o nombre de la variable")
+    comun(p)
+    p.set_defaults(func=cmd_valores)
+
+    p = sub.add_parser("ultimo", help="último dato de una tabla o de una serie")
+    p.add_argument(
+        "objetivo",
+        metavar="TABLA|SERIE",
+        help="id de tabla (número) o código de serie (letras y números)",
+    )
+    p.add_argument(
+        "--donde",
+        action="append",
+        metavar="VARIABLE=VALOR",
+        help="filtra una tabla por una variable, repetible (p. ej. --donde Provincias=Madrid)",
+    )
+    p.add_argument("--desde", metavar="FECHA", help="primer día del periodo (2020-01-01)")
+    p.add_argument("--hasta", metavar="FECHA", help="último día del periodo (2021-12-31)")
+    comun(p)
+    p.set_defaults(func=cmd_ultimo)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except ErrorINE as exc:
+        log("error: {}".format(exc))
+        return 2
+    except OSError as exc:
+        log("error de red: {}".format(exc))
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
